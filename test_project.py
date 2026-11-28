@@ -338,27 +338,69 @@ class KVCacheTests(unittest.TestCase):
         model.eval()
         return model
 
+    def _incremental(self, model, ids, cache, prefill=5):
+        steps = [model(ids[:, :prefill], kv_cache=cache)]
+        for t in range(prefill, ids.size(1)):
+            steps.append(model(ids[:, t:t + 1], kv_cache=cache))
+        return torch.cat(steps, dim=1)
+
     def test_incremental_logits_match_full_forward(self):
         model = self._model()
-        ids = torch.randint(0, 64, (2, 12))
+        ids = torch.randint(0, 64, (2, 16))  # fills the buffer exactly
         with torch.no_grad():
             full = model(ids)
-            # prefill 5 tokens, then feed the remaining 7 one at a time
-            logits, cache = model(ids[:, :5], use_cache=True)
-            steps = [logits]
-            for t in range(5, 12):
-                logits, cache = model(ids[:, t:t + 1], past_kvs=cache, use_cache=True)
-                steps.append(logits)
-        self.assertTrue(torch.allclose(full, torch.cat(steps, dim=1), atol=1e-5))
-        self.assertEqual(cache[0][0].shape, (2, 4, 12, 8))
+            cache = model.new_kv_cache(2)
+            # prefill 5 tokens, then feed the remaining 11 one at a time
+            out = self._incremental(model, ids, cache)
+        self.assertEqual(cache.pos, 16)
+        self.assertTrue(torch.allclose(full, out, atol=1e-5))
+
+    def test_reset_reuses_buffers(self):
+        model = self._model()
+        ids = torch.randint(0, 64, (1, 10))
+        with torch.no_grad():
+            cache = model.new_kv_cache(1)
+            self._incremental(model, torch.randint(0, 64, (1, 14)), cache)  # leave stale data
+            buf = cache[0].k.data_ptr()
+            cache.reset()
+            out = self._incremental(model, ids, cache, prefill=3)
+            full = model(ids)
+        self.assertEqual(cache[0].k.data_ptr(), buf)
+        self.assertTrue(torch.allclose(full, out, atol=1e-5))
+
+    def test_attention_shapes_stay_constant(self):
+        model = self._model()
+        cache = model.new_kv_cache(1)
+        new = torch.zeros(1, 4, 1, 8)
+        shapes = set()
+        with torch.no_grad():
+            model(torch.randint(0, 64, (1, 4)), kv_cache=cache)
+            for _ in range(5):
+                shapes.add(tuple(cache[0].update(new, new)[0].shape))
+                cache.advance(1)
+        self.assertEqual(shapes, {(1, 4, 16, 8)})
+
+    def test_old_checkpoints_still_load(self):
+        model = self._model()
+        state = model.state_dict()
+        self.assertIn("blocks.0.attn.mask", state)  # saved as before
+        self.assertNotIn("blocks.0.attn.blocked", state)  # derived, not saved
+        self._model().load_state_dict(state)
 
     def test_cache_rejects_positions_past_max_seq_len(self):
         model = self._model(max_seq_len=4)
         ids = torch.randint(0, 64, (1, 4))
         with torch.no_grad():
-            _, cache = model(ids, use_cache=True)
+            cache = model.new_kv_cache(1)
+            model(ids, kv_cache=cache)
             with self.assertRaises(ValueError):
-                model(ids[:, -1:], past_kvs=cache, use_cache=True)
+                model(ids[:, -1:], kv_cache=cache)
+
+    def test_cache_rejects_batch_mismatch(self):
+        model = self._model()
+        cache = model.new_kv_cache(2)
+        with torch.no_grad(), self.assertRaises(ValueError):
+            model(torch.randint(0, 64, (1, 4)), kv_cache=cache)
 
     def test_greedy_decode_same_with_and_without_cache(self):
         import generate_samples

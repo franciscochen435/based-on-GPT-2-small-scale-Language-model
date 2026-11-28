@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from config import *
 
-# For each token, calculate the dependency with other tokens. 
+# For each token, calculate the dependency with other tokens.
 class SelfAttention(nn.Module):
     def __init__(self, d_model, n_heads, max_seq_len, dropout=0.15):
         super().__init__()
@@ -14,6 +14,7 @@ class SelfAttention(nn.Module):
         self.d_model = d_model
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
+        self.max_seq_len = max_seq_len
 
         # q: query, k: key, v: value
         self.q_proj = nn.Linear(d_model, d_model)
@@ -22,16 +23,23 @@ class SelfAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model)
         self.dropout = nn.Dropout(dropout)
 
-        self.register_buffer(
-            "mask",
-            torch.tril(torch.ones(max_seq_len, max_seq_len)).unsqueeze(0).unsqueeze(0)
-        )
+        tril = torch.tril(torch.ones(max_seq_len, max_seq_len)).unsqueeze(0).unsqueeze(0)
+        # Kept (float, persistent) so existing checkpoints, which contain it, still load.
+        self.register_buffer("mask", tril)
+        # True where attention is NOT allowed. Precomputed so forward() does not have to
+        # evaluate `mask == 0` in every layer at every step. Not saved in checkpoints.
+        self.register_buffer("blocked", tril == 0, persistent=False)
 
-    def forward(self, x, past_kv=None, use_cache=False):
-        # past_kv: optional (K, V) from earlier tokens, each (B, H, T_past, D).
-        # With a cache, x holds only the new tokens, so K and V are computed once per token
-        # instead of being recomputed for the whole sequence at every decoding step.
+    def forward(self, x, kv_cache=None):
+        # kv_cache: optional LayerKVCache (see KVCache.py). With a cache, x holds only the
+        # new tokens; their K/V are written into the preallocated buffer and attention runs
+        # over the whole buffer, with the causal mask hiding positions not yet written.
         B, T, C = x.shape
+        past_len = kv_cache.pos if kv_cache is not None else 0
+        if past_len + T > self.max_seq_len:
+            raise ValueError(
+                f"Input sequence length {past_len + T} exceeds max_seq_len {self.max_seq_len}."
+            )
 
         Q = self.q_proj(x)  # (B, T, C)
         K = self.k_proj(x)
@@ -43,26 +51,21 @@ class SelfAttention(nn.Module):
         K = K.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         V = V.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
-        if past_kv is not None:
-            past_k, past_v = past_kv
-            K = torch.cat([past_k, K], dim=2)  # (B, H, T_past + T, D)
-            V = torch.cat([past_v, V], dim=2)
-        past_len = K.size(2) - T
+        if kv_cache is not None:
+            K, V = kv_cache.update(K, V)  # (B, H, max_seq_len, D)
 
-        scores = (Q @ K.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (B, H, T, T_past + T)
+        L = K.size(2)  # T without a cache, max_seq_len with one
+        scores = (Q @ K.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (B, H, T, L)
 
         # Casual mask, making sure the model can only view the previous value.
-        # Rows are the new tokens' absolute positions; columns are every cached + new position.
-        mask = self.mask[:, :, past_len:past_len + T, :past_len + T]
-        scores = scores.masked_fill(mask == 0, float('-inf'))
+        # Rows are the new tokens' absolute positions; columns are key positions 0..L-1.
+        # Row i of the lower-triangular mask blocks every column > i, which also hides
+        # cache positions that have not been written yet.
+        scores = scores.masked_fill(self.blocked[:, :, past_len:past_len + T, :L], float('-inf'))
 
         attn = F.softmax(scores, dim=-1)
         attn = self.dropout(attn)
 
         out = attn @ V  # (B, H, T, D)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
-        out = self.out_proj(out)
-
-        if use_cache:
-            return out, (K, V)
-        return out
+        return self.out_proj(out)

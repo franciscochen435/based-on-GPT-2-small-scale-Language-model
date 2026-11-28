@@ -60,9 +60,13 @@ class TextGenerator:
             logits = self.model(self.crop_context(input_ids))
             return logits[:, -1, :], None
         if cache is None or input_ids.size(1) > max_seq_len:
-            logits, cache = self.model(self.crop_context(input_ids), use_cache=True)
+            if cache is None:
+                cache = self.model.new_kv_cache(input_ids.size(0))
+            else:
+                cache.reset()  # reuse the buffers for the rebuilt window
+            logits = self.model(self.crop_context(input_ids), kv_cache=cache)
         else:
-            logits, cache = self.model(input_ids[:, -1:], past_kvs=cache, use_cache=True)
+            logits = self.model(input_ids[:, -1:], kv_cache=cache)
         return logits[:, -1, :], cache
 
     def suppress_special_tokens(self, logits: torch.Tensor) -> torch.Tensor:

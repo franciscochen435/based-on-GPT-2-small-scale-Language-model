@@ -15,7 +15,7 @@ A decoder-only Transformer language model implemented from scratch in PyTorch an
 - **From-scratch architecture.** Multi-head causal self-attention, pre-LayerNorm blocks, GELU feed-forward layers, learned positional embeddings, and tied input/output embeddings. No `nn.Transformer` or pretrained weights.
 - **Custom tokenizer.** Byte-pair encoding with a 32,000-token vocabulary trained on WikiText-103 using Hugging Face `tokenizers`.
 - **Training.** AdamW with decoupled weight decay, linear warmup followed by cosine decay, gradient clipping, best-on-validation checkpoint selection, and resumable training.
-- **Efficient inference.** A key/value cache cuts per-token decoding latency by up to **5.4×** on CPU and produces exactly the same output as full recomputation.
+- **Efficient inference.** A preallocated, fixed-shape key/value cache cuts per-token decoding latency by up to **5.9×** on CPU and **2–4×** on an Apple GPU, and produces exactly the same output as full recomputation.
 - **Decoding.** Greedy, top-k, and nucleus (top-p) sampling with temperature, a repetition penalty, and special-token suppression.
 - **Engineering.** Gradio demo, Docker image, and a unit and integration test suite that runs on every push and pull request.
 
@@ -26,7 +26,7 @@ A decoder-only Transformer language model implemented from scratch in PyTorch an
 | Test perplexity (WikiText-103) | **33.07** |
 | Parameters | 33.7M |
 | Training steps | 200K (~0.8B tokens) |
-| KV-cache decoding speedup (CPU, 248 new tokens) | **5.4×** |
+| KV-cache decoding speedup, 248 new tokens (CPU / Apple GPU) | **4.9–5.9× / 13.5–14.1×** |
 
 ## Model
 
@@ -62,45 +62,68 @@ Without a cache, every new token requires a forward pass over the entire sequenc
 
 Implementation notes:
 
-- `TransformerModel.forward(input_ids, past_kvs=None, use_cache=False)` returns `(logits, present_kvs)` when `use_cache=True`. The default call path, which training uses, is unchanged.
-- Positional embeddings start at the cached length (`start_pos`), and the causal mask is offset so that new tokens can attend to every cached position.
-- Positions are absolute. When a generated sequence grows past the 256-token context window, the window slides and the cache is rebuilt from the cropped context.
+- [`transformer/KVCache.py`](transformer/KVCache.py) preallocates one `(batch, heads, 256, head_dim)` buffer for keys and one for values per layer. Each step writes the new token's keys/values into the buffers in place, so nothing is reallocated as the sequence grows.
+- Attention always runs over the **full** 256-position buffer, and the causal mask hides positions that have not been written yet. Every decoding step therefore has the same tensor shapes.
+- The buffers are zero-initialised. Unwritten value rows get attention weight 0, and `0 × NaN = NaN` if they held uninitialised memory.
+- The causal mask is precomputed as a boolean buffer, so attention does not evaluate `mask == 0` in every layer at every step. The original float `mask` buffer is still saved, so existing checkpoints load unchanged.
+- Positional embeddings start at the cached length (`cache.pos`). Positions are absolute. When a generated sequence grows past the 256-token context window, the window slides and the cache is rebuilt (reusing the same buffers) from the cropped context.
 - `TextGenerator(..., use_cache=True)` is the default. Pass `use_cache=False` to compare against full recomputation.
+
+```python
+cache = model.new_kv_cache(batch_size=1)
+logits = model(prompt_ids, kv_cache=cache)        # prefill
+logits = model(next_token_ids, kv_cache=cache)    # one step; cache.pos advances in place
+cache.reset()                                     # reuse the buffers for a new sequence
+```
+
+The default call `model(input_ids)`, which training uses, is unchanged.
+
+### Why a fixed-shape cache
+
+The first version of the cache grew each layer's keys and values with `torch.cat` at every step. On CPU it worked as expected. On the Apple GPU it made short generations *slower* than no cache. To find out why, three cache implementations were compared with the same model and benchmark:
+
+| Implementation | CPU, 32 / 248 new tokens | Apple GPU, 32 / 248 new tokens |
+|---|---:|---:|
+| Grow the cache with `torch.cat` (original) | 3.0–3.1× / 4.6–5.4× | **0.85–0.89×** / 5.4–5.5× |
+| Preallocated buffer, attend over the written prefix | 2.8–3.0× / 4.9–5.9× | 1.2–1.3× / 7.9–8.8× |
+| Preallocated buffer, attend over the full window + mask (**current**) | 2.3–2.8× / 4.9–5.9× | **1.9–2.1×** / 13.5–14.1× |
+
+Speedups are relative to no cache, as ranges over two runs.
+
+- Removing the per-step reallocation helped on the GPU, but most of the gain came only once the tensor shapes stopped changing between steps.
+- The fixed-shape version deliberately computes attention scores for all 256 positions at every step. On the GPU it is still the fastest at every length.
+- At this model size, per-operation dispatch overhead, not arithmetic, dominates GPU decoding.
+- On CPU, where cost tracks arithmetic, the extra work makes very short generations slightly slower. From about 128 new tokens on, the three versions are on par.
 
 ### Benchmark
 
-These numbers come from greedy decoding in float32 with batch size 1 and an 8-token prompt. Each result is the fastest of 3 runs. The model uses the configuration above with random weights, because weights do not affect speed. Hardware: Apple Silicon MacBook Air.
+These numbers come from greedy decoding in float32 with batch size 1 and an 8-token prompt. Each result is the fastest of 3 runs after a full-length warm-up, and the table shows the range over two separate runs. The model uses the configuration above with random weights, because weights do not affect speed. Hardware: Apple M2 MacBook Air.
 
-**CPU**
+| New tokens | CPU, no cache | CPU, KV cache | CPU speedup | GPU (MPS), no cache | GPU, KV cache | GPU speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 14.1–14.4 ms | 5.2–6.2 ms | 2.3–2.8× | 17.6–18.5 ms | 8.8–9.5 ms | 1.9–2.1× |
+| 64 | 16.1–16.6 | 4.7–6.0 | 2.7–3.5× | 20.5–21.7 | 8.7–9.6 | 2.1–2.5× |
+| 128 | 21.3–23.0 | 4.7–5.1 | 4.5× | 28.1–32.5 | 8.4–10.3 | 2.7–3.9× |
+| 248 | 28.3–28.6 | 4.8–5.8 | 4.9–5.9× | 120.6–124.4 | 8.5–9.2 | 13.5–14.1× |
 
-| New tokens | No cache (ms/token) | KV cache (ms/token) | Speedup | Cache size |
-|---:|---:|---:|---:|---:|
-| 32 | 18.4 | 6.3 | 2.9× | 1.4 MB |
-| 64 | 20.5 | 5.5 | 3.7× | 2.5 MB |
-| 128 | 26.7 | 5.6 | 4.8× | 4.8 MB |
-| 248 | 42.9 | 8.0 | **5.4×** | 9.0 MB |
-
-**Apple GPU (MPS)**
-
-| New tokens | No cache (ms/token) | KV cache (ms/token) | Speedup |
-|---:|---:|---:|---:|
-| 32 | 33.3 | 39.7 | 0.84× |
-| 64 | 38.0 | 47.0 | 0.81× |
-| 128 | 63.5 | 64.5 | 0.98× |
-| 248 | 164.9 | 90.3 | **1.8×** |
+Times are per generated token.
 
 Observations:
 
-- On CPU, the uncached cost per token grows with sequence length, while the cached cost stays roughly flat. The speedup therefore increases with output length.
-- On MPS, single-token steps are too small to use the GPU efficiently, so kernel-launch overhead dominates. The cache helps only for longer outputs. The Hugging Face Space runs on CPU, where the cache pays off.
-- Cache memory is `2 × layers × seq_len × d_model × 4 bytes`, which is 9 MB at full context for this model.
+- Without a cache, the cost per token grows with sequence length. With the cache, it stays roughly flat on both devices.
+- On the GPU, uncached decoding slows down sharply between 128 and 248 tokens, which inflates the speedup at 248 tokens. The 32–128 token range is more representative.
+- For this small model, the CPU decodes about as fast as the GPU. The Hugging Face Space runs on CPU.
+- The cache always holds the full context: `2 × layers × 256 × d_model × 4 bytes`, which is 9 MB for this model.
 - The cached and uncached outputs are identical. The test suite verifies this (`KVCacheTests`).
+- MPS timings vary noticeably between runs. Compare settings within the same run.
 
 To reproduce:
 
 ```bash
 python benchmark_kv_cache.py --device cpu
 python benchmark_kv_cache.py --device mps            # or cuda
+python benchmark_kv_cache.py --device mps --steps    # also per-step latency vs. position
+python benchmark_kv_cache.py --device mps --profile  # torch.profiler op breakdown
 python benchmark_kv_cache.py --checkpoint gpt_model.pt
 ```
 
@@ -157,6 +180,7 @@ pytest -q test_project.py
 ├── transformer/
 │   ├── Embedding.py            # token + learned positional embeddings
 │   ├── SelfAttention.py        # multi-head causal self-attention (with KV cache)
+│   ├── KVCache.py              # preallocated fixed-shape key/value cache
 │   ├── FeedForward.py          # position-wise MLP (GELU)
 │   ├── TransformerBlock.py     # pre-LN residual block
 │   ├── TransformerModel.py     # full decoder-only model
